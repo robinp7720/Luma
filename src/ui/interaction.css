@@ -35,12 +35,6 @@ button.launcher-mode:checked {
   animation: luma-filter-select 240ms ease-out;
 }
 
-.launcher-hints {
-  color: @luma_on_surface_variant;
-  font-size: 12px;
-  padding: 4px 4px 0;
-}
-
 .launcher-entry,
 .launcher-row,
 button.launcher-mode,

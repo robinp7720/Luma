@@ -1199,31 +1199,6 @@ fn build_ui(
         },
     );
     outer.insert_child_after(&navigation.root, Some(&entry_overlay));
-    let hints = Label::new(Some(
-        "↑↓ Navigate · Enter Actions/Open · Ctrl+K Modes · Ctrl+R Retry · Ctrl+Delete Forget",
-    ));
-    hints.add_css_class("launcher-hints");
-    hints.set_xalign(0.0);
-    hints.set_wrap(true);
-    let hints_for_selection = hints.clone();
-    let results_for_hints = current_results.clone();
-    list.connect_row_selected(move |_, row| {
-        let results = results_for_hints.borrow();
-        let item = row.and_then(|row| results.get(row.index() as usize));
-        let action = match item.map(|item| &item.action) {
-            Some(Action::PasswordActions { .. }) => "Enter: password actions",
-            Some(Action::TimerActions { .. }) => "Enter: pause, resume or cancel",
-            Some(Action::NotificationActions { .. }) => "Enter: notification actions",
-            Some(Action::RestoreClipboard { .. }) => "Enter: copy to clipboard",
-            Some(Action::SetWallpaper { .. }) => "Enter: apply wallpaper",
-            Some(Action::OpenConfigPanel) => "Enter: settings",
-            Some(Action::InstallPackage { .. }) => "Enter: install in terminal",
-            Some(Action::None) | None => "↑↓ Navigate",
-            _ => "Enter: open or run",
-        };
-        hints_for_selection.set_label(&format!("{action} · Esc Close · Ctrl+K Modes\nCtrl+1–5 Filter · Ctrl+R Retry · Ctrl+Delete Forget"));
-    });
-    outer.append(&hints);
     let clipboard_url = Rc::new(RefCell::new(None::<String>));
     let search = SearchController::new(
         window.clone(),
