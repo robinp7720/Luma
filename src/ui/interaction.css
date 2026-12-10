@@ -103,3 +103,11 @@ button.launcher-mode-choice:focus-visible {
   background: @luma_surface;
   border-color: alpha(@luma_primary, 0.4);
 }
+
+.launcher-mode-check { opacity: 0; }
+.launcher-mode-choice:checked .launcher-mode-check {
+  opacity: 1;
+  color: @luma_primary;
+}
+.launcher-mode-prefix, .launcher-mode-empty { color: @luma_on_surface_variant; }
+.launcher-mode-empty { padding: 16px 8px; }

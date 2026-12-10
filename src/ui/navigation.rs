@@ -1,4 +1,6 @@
-use crate::model::{QueryInput, SearchMode};
+use std::rc::Rc;
+
+use crate::model::{QueryInput, SearchMode, SourceFilter};
 use gtk4::{self as gtk, gdk, prelude::*};
 
 const MODES: [(&str, &str, SearchMode); 5] = [
@@ -43,6 +45,15 @@ pub(crate) struct SearchNavigation {
     pub root: gtk::Box,
     buttons: Vec<gtk::ToggleButton>,
     picker: gtk::MenuButton,
+    choices: Rc<Vec<ModeChoice>>,
+}
+
+struct ModeChoice {
+    label: &'static str,
+    prefix: &'static str,
+    mode: SearchMode,
+    source_filter: SourceFilter,
+    button: gtk::ToggleButton,
 }
 
 impl SearchNavigation {
@@ -74,25 +85,38 @@ impl SearchNavigation {
             buttons.push(button);
         }
         let picker = gtk::MenuButton::builder()
-            .label("More…")
+            .label("More")
             .tooltip_text("Search all modes · Ctrl+K")
             .build();
         if let Some(button) = picker.first_child() {
             button.add_css_class("launcher-mode");
         }
         let popover = gtk::Popover::new();
+        popover.set_has_arrow(false);
         popover.add_css_class("launcher-mode-popover");
         let content = gtk::Box::new(gtk::Orientation::Vertical, 6);
         let filter = gtk::SearchEntry::builder()
             .placeholder_text("Find a mode…")
             .build();
         content.append(&filter);
-        let choices = gtk::Box::new(gtk::Orientation::Vertical, 2);
+        let choices = gtk::Box::new(gtk::Orientation::Vertical, 0);
         let mut mode_buttons = Vec::new();
         for &(label, prefix) in ALL_MODES {
-            let button = gtk::Button::with_label(&format!("{label}  {prefix}"));
-            button.set_halign(gtk::Align::Fill);
+            let button = gtk::ToggleButton::new();
             button.add_css_class("launcher-mode-choice");
+            button.update_property(&[gtk::accessible::Property::Label(label)]);
+            let row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+            let check = gtk::Image::from_icon_name("object-select-symbolic");
+            check.add_css_class("launcher-mode-check");
+            let name = gtk::Label::new(Some(label));
+            name.set_xalign(0.0);
+            name.set_hexpand(true);
+            let shortcut = gtk::Label::new(Some(prefix));
+            shortcut.add_css_class("launcher-mode-prefix");
+            row.append(&check);
+            row.append(&name);
+            row.append(&shortcut);
+            button.set_child(Some(&row));
             let entry = entry.downgrade();
             let popover = popover.downgrade();
             button.connect_clicked(move |_| {
@@ -103,37 +127,51 @@ impl SearchNavigation {
                 select_prefix(&entry, default_mode, prefix);
             });
             choices.append(&button);
-            mode_buttons.push((label.to_lowercase(), prefix.to_string(), button));
+            let query = QueryInput::parse(prefix, SearchMode::All);
+            mode_buttons.push(ModeChoice {
+                label,
+                prefix,
+                mode: query.mode,
+                source_filter: query.source_filter,
+                button,
+            });
         }
-        let mode_buttons = std::rc::Rc::new(mode_buttons);
+        let empty = gtk::Label::new(Some("No matching modes"));
+        empty.add_css_class("launcher-mode-empty");
+        empty.set_visible(false);
+        choices.append(&empty);
+        let mode_buttons = Rc::new(mode_buttons);
         let filtered_buttons = mode_buttons.clone();
         filter.connect_changed(move |filter| {
-            let text = filter.text().to_lowercase();
-            for (label, prefix, button) in filtered_buttons.iter() {
-                button.set_visible(label.contains(&text) || prefix.contains(&text));
+            let text = filter.text().trim().to_lowercase();
+            let mut found = false;
+            for choice in filtered_buttons.iter() {
+                let matches =
+                    choice.label.to_lowercase().contains(&text) || choice.prefix.contains(&text);
+                choice.button.set_visible(matches);
+                found |= matches;
             }
+            empty.set_visible(!found);
         });
         let keys = gtk::EventControllerKey::new();
         let key_buttons = mode_buttons.clone();
         keys.connect_key_pressed(move |_, key, _, _| {
             if key == gdk::Key::Down {
-                if let Some((_, _, button)) = key_buttons
-                    .iter()
-                    .find(|(_, _, button)| button.is_visible())
-                {
-                    button.grab_focus();
+                if let Some(choice) = key_buttons.iter().find(|choice| choice.button.is_visible()) {
+                    choice.button.grab_focus();
                 }
                 return gtk::glib::Propagation::Stop;
             }
             gtk::glib::Propagation::Proceed
         });
         filter.add_controller(keys);
+        let enter_buttons = mode_buttons.clone();
         filter.connect_activate(move |_| {
-            if let Some((_, _, button)) = mode_buttons
+            if let Some(choice) = enter_buttons
                 .iter()
-                .find(|(_, _, button)| button.is_visible())
+                .find(|choice| choice.button.is_visible())
             {
-                button.emit_clicked();
+                choice.button.emit_clicked();
             }
         });
         let scroll = gtk::ScrolledWindow::builder()
@@ -145,6 +183,19 @@ impl SearchNavigation {
             .build();
         content.append(&scroll);
         popover.set_child(Some(&content));
+        let dismiss = gtk::EventControllerKey::new();
+        dismiss.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let weak_popover = popover.downgrade();
+        dismiss.connect_key_pressed(move |_, key, _, _| {
+            if key == gdk::Key::Escape
+                && let Some(popover) = weak_popover.upgrade()
+            {
+                popover.popdown();
+                return gtk::glib::Propagation::Stop;
+            }
+            gtk::glib::Propagation::Proceed
+        });
+        popover.add_controller(dismiss);
         popover.connect_show(move |_| {
             filter.set_text("");
             filter.grab_focus();
@@ -157,6 +208,12 @@ impl SearchNavigation {
             let Some(window) = entry.root().and_downcast::<gtk::ApplicationWindow>() else {
                 return;
             };
+            // GtkMenuButton restores focus to its toggle as the popover closes.
+            gtk::glib::idle_add_local_once(move || {
+                if entry.is_mapped() {
+                    entry.grab_focus_without_selecting();
+                }
+            });
             gtk::glib::timeout_add_local_once(std::time::Duration::from_millis(50), move || {
                 if window.is_visible() && !window.is_active() {
                     window.close();
@@ -169,6 +226,7 @@ impl SearchNavigation {
             root,
             buttons,
             picker,
+            choices: mode_buttons,
         };
         navigation.update(entry, default_mode);
         let navigation_for_query = navigation.clone();
@@ -177,9 +235,28 @@ impl SearchNavigation {
     }
 
     fn update(&self, entry: &gtk::Entry, default_mode: SearchMode) {
-        let mode = QueryInput::parse(&entry.text(), default_mode).mode;
+        let query = QueryInput::parse(&entry.text(), default_mode);
+        let mut primary = false;
         for (button, (_, _, candidate)) in self.buttons.iter().zip(MODES) {
-            button.set_active(candidate == mode);
+            let active = candidate == query.mode && query.source_filter == SourceFilter::All;
+            button.set_active(active);
+            primary |= active;
+        }
+        let mut picker_label = "More";
+        for choice in self.choices.iter() {
+            let active = (choice.mode, choice.source_filter) == (query.mode, query.source_filter);
+            choice.button.set_active(active);
+            if active && !primary {
+                picker_label = choice.label;
+            }
+        }
+        if self.picker.label().as_deref() != Some(picker_label) {
+            self.picker.set_label(picker_label);
+        }
+        if primary {
+            self.picker.remove_css_class("current-mode");
+        } else {
+            self.picker.add_css_class("current-mode");
         }
     }
 
@@ -233,6 +310,32 @@ mod tests {
                 assert_ne!(query.mode, SearchMode::All, "{label} must narrow the mode");
             }
         }
+    }
+
+    #[test]
+    #[ignore = "requires a GTK display"]
+    fn bookmarks_and_recents_select_the_picker_and_keep_the_query() {
+        gtk::init().unwrap();
+        let entry = gtk::Entry::new();
+        let navigation = SearchNavigation::new(&entry, SearchMode::Apps);
+        for (prefix, label) in [("bookmark:", "Bookmarks"), ("recent:", "Recent Files")] {
+            let query = format!("{prefix} project notes");
+            entry.set_text(&query);
+            assert_eq!(entry.text(), query);
+            assert_eq!(navigation.picker.label().as_deref(), Some(label));
+            assert!(navigation.buttons.iter().all(|button| !button.is_active()));
+            let selected: Vec<_> = navigation
+                .choices
+                .iter()
+                .filter(|choice| choice.button.is_active())
+                .map(|choice| choice.label)
+                .collect();
+            assert_eq!(selected, [label]);
+        }
+        navigation.buttons[1].emit_clicked();
+        assert_eq!(entry.text(), "app: project notes");
+        assert!(navigation.buttons[1].is_active());
+        assert_eq!(navigation.picker.label().as_deref(), Some("More"));
     }
 
     #[test]

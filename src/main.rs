@@ -359,6 +359,7 @@ impl SearchController {
     }
 
     fn pause_search_updates(&self) {
+        self.source_counts.set_visible(false);
         let mut state = self.state.borrow_mut();
         state.generation = state.generation.saturating_add(1);
         state.local_results = None;
@@ -679,36 +680,36 @@ impl SearchController {
         let count_sources = |items: &[ResultItem]| {
             let mut counts = std::collections::BTreeMap::new();
             for item in items {
-                *counts.entry(item.source).or_insert(0usize) += 1;
+                if let Some(&(_, prefix)) = ui::navigation::ALL_MODES
+                    .iter()
+                    .find(|(label, _)| *label == item.source)
+                {
+                    *counts.entry((item.source, prefix)).or_insert(0usize) += 1;
+                }
             }
             counts
         };
-        if count_sources(&results) != count_sources(&self.current_results.borrow()) {
+        let counts = count_sources(&results);
+        let can_narrow = counts.len() > 1;
+        if can_narrow
+            && (!self.source_counts.is_visible()
+                || counts != count_sources(&self.current_results.borrow()))
+        {
             while let Some(child) = self.source_counts.first_child() {
                 self.source_counts.remove(&child);
             }
-            let mut counts = std::collections::BTreeMap::new();
-            for item in &results {
-                if !item.source.is_empty() {
-                    *counts.entry(item.source).or_insert(0usize) += 1;
-                }
-            }
-            for (source, count) in counts {
-                let Some((_, prefix)) = ui::navigation::ALL_MODES
-                    .iter()
-                    .find(|(label, _)| *label == source)
-                else {
-                    continue;
-                };
+            for ((source, prefix), count) in counts {
                 let button = Button::with_label(&format!("{source} {count}"));
                 button.add_css_class("launcher-mode");
+                button.add_css_class("launcher-source-filter");
                 button.set_tooltip_text(Some(&format!("Search only {source}")));
-                let (entry, mode, prefix) = (self.entry.clone(), self.mode, *prefix);
+                let (entry, mode) = (self.entry.clone(), self.mode);
                 button
                     .connect_clicked(move |_| ui::navigation::select_prefix(&entry, mode, prefix));
                 self.source_counts.append(&button);
             }
         }
+        self.source_counts.set_visible(can_narrow);
         if same_presentation(&self.current_results.borrow(), &results) {
             sync_levels(&results);
             self.current_results.replace(results);
@@ -1226,7 +1227,13 @@ fn build_ui(
         .min_content_height(36)
         .child(&search.source_counts)
         .build();
-    outer.insert_child_after(&source_counts_scroll, Some(&entry_overlay));
+    search.source_counts.set_visible(false);
+    search
+        .source_counts
+        .bind_property("visible", &source_counts_scroll, "visible")
+        .sync_create()
+        .build();
+    outer.insert_child_after(&source_counts_scroll, Some(&navigation.root));
 
     search.start_update_poller();
     search.install_level_sink();
