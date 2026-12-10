@@ -32,9 +32,10 @@ use crate::sources::{
 };
 use crate::ui::navigation::SearchNavigation;
 use crate::ui::results::{
-    background_processing_after_update, finalize_loaded_results, install_frame_profiler,
-    move_selection, nudge_level, pending_deferred_results, profiling_enabled, rebuild_results,
-    same_presentation, set_background_processing, set_level_sink, sync_levels,
+    background_processing_after_update, clear_level_controls, finalize_loaded_results,
+    install_frame_profiler, move_selection, nudge_level, pending_deferred_results,
+    profiling_enabled, rebuild_results, same_presentation, set_background_processing,
+    set_level_sink, sync_levels,
 };
 use crate::ui::theme::apply_css;
 use anyhow::{Context, Result};
@@ -49,8 +50,7 @@ use gtk4::{
     Label, ListBox, Orientation, Overlay, ScrolledWindow, SelectionMode, Spinner,
 };
 use gtk4_layer_shell::LayerShell;
-use std::cell::Cell;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::process::Command;
 use std::rc::Rc;
 use std::sync::{
@@ -78,6 +78,9 @@ enum LauncherPlacement {
     about = "Unified predictive desktop launcher for apps, windows, files, passwords, email, SSH, commands, web, and libqalculate"
 )]
 struct Cli {
+    /// Prepare the launcher without opening a window and keep it available.
+    #[arg(long, exclusive = true)]
+    background: bool,
     /// Close an already visible launcher when the same shortcut is repeated.
     #[arg(long)]
     toggle: bool,
@@ -854,14 +857,7 @@ pub(crate) fn app_config() -> Option<Arc<ConfigStore>> {
     APP_CONFIG.get().cloned()
 }
 
-fn main() {
-    if let Err(error) = run() {
-        eprintln!("{error:?}");
-        std::process::exit(1);
-    }
-}
-
-fn run() -> Result<()> {
+fn main() -> glib::ExitCode {
     let started = std::time::Instant::now();
     let args: Vec<String> = std::env::args().collect();
     configure_gdk_backend();
@@ -869,6 +865,14 @@ fn run() -> Result<()> {
         .application_id("me.robindecker.Luma")
         .flags(gio::ApplicationFlags::HANDLES_COMMAND_LINE)
         .build();
+    application.add_main_option(
+        "background",
+        glib::Char::from(b'\0'),
+        glib::OptionFlags::NONE,
+        glib::OptionArg::None,
+        "Prepare the launcher in the background for this desktop session",
+        None,
+    );
     application.add_main_option(
         "toggle",
         glib::Char::from(b'\0'),
@@ -908,41 +912,70 @@ fn run() -> Result<()> {
         );
     }
 
+    // Report invalid invocations in the calling terminal even when the primary
+    // process belongs to the compositor.
+    application.connect_handle_local_options(|_, options| match cli_from_options(options) {
+        Ok(_) => std::ops::ControlFlow::Continue(()),
+        Err(error) => {
+            eprintln!("{error}");
+            std::ops::ControlFlow::Break(glib::ExitCode::FAILURE)
+        }
+    });
+
     // Remote shortcut invocations must reach the primary process before doing
     // any indexing. Startup runs only in the primary GApplication instance.
-    let sources = RefCell::new(None::<(std::time::Instant, Arc<Sources>)>);
-    application.connect_startup(move |app| {
+    application.connect_startup(move |_| {
         if profiling_enabled() {
             eprintln!(
                 "[luma-profile] application startup={:.2}ms",
                 started.elapsed().as_secs_f64() * 1_000.0
             );
         }
-        let config = Arc::new(ConfigStore::load());
-        app.set_inactivity_timeout(
-            config
-                .current()
-                .ui
-                .idle_timeout_seconds
-                .saturating_mul(1_000),
-        );
-        let _ = APP_CONFIG.set(config.clone());
+        let _ = APP_CONFIG.set(Arc::new(ConfigStore::load()));
     });
+    let resident = RefCell::new(None);
+    let sources = Rc::new(RefCell::new(None::<(std::time::Instant, Arc<Sources>)>));
     let last_launch = Rc::new(RefCell::new(None::<Cli>));
+    let last_window = last_launch.clone();
+    application.connect_window_removed(move |_, window| {
+        if window.title().as_deref() == Some("Luma") {
+            last_window.take();
+        }
+    });
     application.connect_command_line(move |app, command_line| {
-        let mut cli = match cli_from_command_line(command_line) {
+        let mut cli = match cli_from_options(&command_line.options_dict()) {
             Ok(cli) => cli,
             Err(error) => {
                 eprintln!("{error}");
                 return glib::ExitCode::FAILURE;
             }
         };
-        let mode = cli.mode.unwrap_or_else(|| {
-            app_config()
-                .expect("primary startup config")
-                .current()
-                .default_mode
-        });
+        let config = app_config().expect("primary startup config");
+        if command_line.is_remote() && config.reload() {
+            sources.take();
+        }
+        let current = config.current();
+        let idle_seconds = current.ui.idle_timeout_seconds;
+        app.set_inactivity_timeout(idle_seconds.saturating_mul(1_000));
+        if idle_seconds == 0 {
+            resident.take();
+        }
+        if cli.background {
+            if idle_seconds > 0 {
+                resident.borrow_mut().get_or_insert_with(|| {
+                    if app.windows().is_empty() {
+                        // Realizing a hidden window initializes GTK's chosen renderer
+                        // without mapping a surface or taking keyboard focus.
+                        let warmup = gtk4::Window::new();
+                        gtk4::prelude::WidgetExt::realize(&warmup);
+                        warmup.destroy();
+                    }
+                    app.hold()
+                });
+            }
+            return glib::ExitCode::SUCCESS;
+        }
+        let mode = cli.mode.unwrap_or(current.default_mode);
         cli.mode = Some(mode);
         let launcher_windows = app
             .windows()
@@ -961,19 +994,33 @@ fn run() -> Result<()> {
         if toggle_closed {
             return glib::ExitCode::SUCCESS;
         }
-        // Frequent reopening can keep the primary process alive indefinitely.
-        // Bound index age too, so newly installed apps and bookmarks appear.
+        // Share indexes across quick toggles and release them while idle, including
+        // in a resident process. A visible window owns its own reference.
         let sources = {
             let mut cache = sources.borrow_mut();
             if cache
                 .as_ref()
                 .is_none_or(|(loaded, _)| loaded.elapsed() >= SOURCE_CACHE_LIFETIME)
             {
-                let config = app_config().expect("primary startup config");
-                *cache = Some((std::time::Instant::now(), Arc::new(Sources::load(config))));
+                let loaded = std::time::Instant::now();
+                *cache = Some((loaded, Arc::new(Sources::new(config))));
+                let sources = sources.clone();
+                glib::timeout_add_local_once(SOURCE_CACHE_LIFETIME, move || {
+                    let mut cache = sources.borrow_mut();
+                    if cache
+                        .as_ref()
+                        .is_some_and(|(created, _)| *created == loaded)
+                    {
+                        cache.take();
+                    }
+                });
             }
             cache.as_ref().expect("initialized source cache").1.clone()
         };
+        if cli.context.is_none() {
+            let query = QueryInput::parse(cli.query.as_deref().unwrap_or_default(), mode);
+            sources.prepare_apps(&query);
+        }
         last_launch.replace(Some(cli.clone()));
         // Complete the handoff before presenting Luma, so a late close request
         // cannot dismiss a settings page subsequently opened from the launcher.
@@ -990,12 +1037,18 @@ fn run() -> Result<()> {
         glib::ExitCode::SUCCESS
     });
 
-    application.run_with_args(&args);
-    Ok(())
+    application.run_with_args(&args)
 }
 
-fn cli_from_command_line(command_line: &gio::ApplicationCommandLine) -> Result<Cli> {
-    let options = command_line.options_dict();
+fn cli_from_options(options: &glib::VariantDict) -> Result<Cli> {
+    let background = options.lookup::<bool>("background")?.unwrap_or(false);
+    if background
+        && ["toggle", "mode", "query", "context", "output", "placement"]
+            .iter()
+            .any(|key| options.contains(key))
+    {
+        anyhow::bail!("--background must be used on its own");
+    }
     let string_option = |name: &str| -> Result<Option<String>> {
         options
             .lookup::<String>(name)
@@ -1021,6 +1074,7 @@ fn cli_from_command_line(command_line: &gio::ApplicationCommandLine) -> Result<C
         .transpose()?
         .unwrap_or_default();
     Ok(Cli {
+        background,
         toggle: options.lookup::<bool>("toggle")?.unwrap_or(false),
         mode,
         query: string_option("query")?,
@@ -1511,6 +1565,7 @@ fn build_ui(
                 object.disconnect(handler);
             }
             search.pause_search_updates();
+            clear_level_controls();
             search.current_results.borrow_mut().clear();
             search.add_password_draft.replace(None);
             search.clipboard_url.replace(None);

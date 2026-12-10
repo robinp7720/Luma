@@ -16,8 +16,8 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 mod clipboard;
 mod indexed;
@@ -314,73 +314,131 @@ enum EmailBackend {
     LocalMail,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct Sources {
     config: Arc<ConfigStore>,
     pub(crate) wallpaper_session: Arc<Mutex<wallpapers::WallpaperSession>>,
-    apps: Vec<AppEntry>,
-    ssh_hosts: Vec<String>,
-    pass_entries: Arc<Mutex<Vec<PassEntry>>>,
-    commands: Vec<String>,
-    bookmarks: Vec<BookmarkEntry>,
-    recent_files: Vec<RecentFileEntry>,
-    package_search_backend: Option<PackageSearchBackend>,
-    thunderbird_email_database_paths: Vec<PathBuf>,
-    local_email_entries: Vec<EmailEntry>,
-    file_search_backend: Option<FileSearchBackend>,
-    pass_available: bool,
-    qalc_available: bool,
-    predictions: Arc<Mutex<PredictionStore>>,
+    apps: OnceLock<Vec<AppEntry>>,
+    ssh_hosts: OnceLock<Vec<String>>,
+    pass_entries: OnceLock<Mutex<Vec<PassEntry>>>,
+    commands: OnceLock<Vec<String>>,
+    bookmarks: OnceLock<Vec<BookmarkEntry>>,
+    recent_files: OnceLock<Vec<RecentFileEntry>>,
+    package_search_backend: OnceLock<Option<PackageSearchBackend>>,
+    thunderbird_email_database_paths: OnceLock<Vec<PathBuf>>,
+    local_email_entries: OnceLock<Vec<EmailEntry>>,
+    file_search_backend: OnceLock<Option<FileSearchBackend>>,
+    pass_available: OnceLock<bool>,
+    qalc_available: OnceLock<bool>,
+    predictions: OnceLock<Arc<Mutex<PredictionStore>>>,
 }
 
 impl Sources {
-    pub fn load(config: Arc<ConfigStore>) -> Self {
-        let started = Instant::now();
-        let sources = Self {
-            config: config.clone(),
+    pub fn new(config: Arc<ConfigStore>) -> Self {
+        Self {
+            config,
             wallpaper_session: Default::default(),
-            apps: load_applications(),
-            ssh_hosts: load_ssh_hosts(),
-            pass_entries: Arc::new(Mutex::new(load_pass_entries(&config.current()))),
-            commands: load_commands(),
-            bookmarks: load_browser_bookmarks(),
-            recent_files: load_recent_files(),
-            package_search_backend: PackageSearchBackend::detect(),
-            thunderbird_email_database_paths: load_thunderbird_email_databases(
-                &config.current().integrations.email,
-            ),
-            local_email_entries: load_local_email_entries(&config.current().integrations.email),
-            file_search_backend: FileSearchBackend::detect(),
-            pass_available: command_exists("pass"),
-            qalc_available: command_exists("qalc"),
-            predictions: crate::prediction::shared(),
-        };
-        if crate::ui::results::profiling_enabled() {
-            eprintln!(
-                "[luma-profile] index load={:.2}ms",
-                started.elapsed().as_secs_f64() * 1_000.0
-            );
+            apps: OnceLock::new(),
+            ssh_hosts: OnceLock::new(),
+            pass_entries: OnceLock::new(),
+            commands: OnceLock::new(),
+            bookmarks: OnceLock::new(),
+            recent_files: OnceLock::new(),
+            package_search_backend: OnceLock::new(),
+            thunderbird_email_database_paths: OnceLock::new(),
+            local_email_entries: OnceLock::new(),
+            file_search_backend: OnceLock::new(),
+            pass_available: OnceLock::new(),
+            qalc_available: OnceLock::new(),
+            predictions: OnceLock::new(),
         }
-        sources
+    }
+
+    /// Start desktop-entry enumeration alongside window construction for searches that use it.
+    pub fn prepare_apps(self: &Arc<Self>, query: &QueryInput) {
+        if query.mode.includes(SearchMode::Apps)
+            && query.source_filter == SourceFilter::All
+            && self.apps.get().is_none()
+            && self.current_config().sources.apps
+        {
+            let sources = self.clone();
+            std::thread::spawn(move || {
+                sources.apps();
+            });
+        }
+    }
+
+    fn apps(&self) -> &[AppEntry] {
+        self.apps.get_or_init(load_applications)
+    }
+
+    fn ssh_hosts(&self) -> &[String] {
+        self.ssh_hosts.get_or_init(load_ssh_hosts)
+    }
+
+    fn commands(&self) -> &[String] {
+        self.commands.get_or_init(load_commands)
+    }
+
+    fn pass_available(&self) -> bool {
+        *self.pass_available.get_or_init(|| command_exists("pass"))
+    }
+
+    fn qalc_available(&self) -> bool {
+        *self.qalc_available.get_or_init(|| command_exists("qalc"))
+    }
+
+    fn package_search_backend(&self) -> Option<PackageSearchBackend> {
+        *self
+            .package_search_backend
+            .get_or_init(PackageSearchBackend::detect)
+    }
+
+    fn pass_entries(&self) -> &Mutex<Vec<PassEntry>> {
+        self.pass_entries
+            .get_or_init(|| Mutex::new(load_pass_entries(&self.current_config())))
+    }
+
+    fn thunderbird_databases(&self) -> &[PathBuf] {
+        self.thunderbird_email_database_paths.get_or_init(|| {
+            load_thunderbird_email_databases(&self.current_config().integrations.email)
+        })
+    }
+
+    fn local_mail(&self) -> &[EmailEntry] {
+        self.local_email_entries
+            .get_or_init(|| load_local_email_entries(&self.current_config().integrations.email))
+    }
+
+    fn local_mail_available(&self, config: &crate::config::EmailConfig) -> bool {
+        config.local_mail_enabled
+            && self.local_email_entries.get().map_or_else(
+                || !local_email_roots(config).is_empty(),
+                |entries| !entries.is_empty(),
+            )
+    }
+
+    fn predictions(&self) -> &Mutex<PredictionStore> {
+        self.predictions.get_or_init(crate::prediction::shared)
     }
 
     #[cfg(test)]
     pub fn with_config(config: LauncherConfig) -> Self {
-        Self::load(Arc::new(ConfigStore::disabled(config)))
+        Self::new(Arc::new(ConfigStore::disabled(config)))
     }
 
     pub fn refresh_pass_entries(&self) {
-        if !self.pass_available {
+        if !self.pass_available() {
             return;
         }
 
-        if let Ok(mut entries) = self.pass_entries.lock() {
+        if let Ok(mut entries) = self.pass_entries().lock() {
             *entries = load_pass_entries(&self.current_config());
         }
     }
 
     pub fn password_entry_exists(&self, entry: &str) -> bool {
-        self.pass_entries
+        self.pass_entries()
             .lock()
             .is_ok_and(|entries| entries.iter().any(|candidate| candidate.name == entry))
     }
@@ -392,7 +450,9 @@ impl Sources {
     fn configured_file_search_backend(&self) -> Option<FileSearchBackend> {
         match self.current_config().integrations.file_search_backend {
             FileSearchBackendChoice::Disabled => None,
-            FileSearchBackendChoice::Auto => self.file_search_backend,
+            FileSearchBackendChoice::Auto => *self
+                .file_search_backend
+                .get_or_init(FileSearchBackend::detect),
             FileSearchBackendChoice::LocalSearch => {
                 if command_exists("localsearch") {
                     Some(FileSearchBackend::LocalSearch)
@@ -643,10 +703,9 @@ impl Sources {
         let evolution_helper_available =
             email_config.evolution_enabled && evolution_helper_command(email_config).is_some();
         config.sources.email
-            && ((email_config.thunderbird_enabled
-                && !self.thunderbird_email_database_paths.is_empty())
+            && ((email_config.thunderbird_enabled && !self.thunderbird_databases().is_empty())
                 || evolution_helper_available
-                || (email_config.local_mail_enabled && !self.local_email_entries.is_empty()))
+                || self.local_mail_available(email_config))
     }
 
     fn should_defer_controls_search(&self, query: &QueryInput) -> bool {
@@ -663,7 +722,7 @@ impl Sources {
         }
 
         self.current_config().sources.packages
-            && package_backend_for_query(query, self.package_search_backend).is_some()
+            && package_backend_for_query(query, self.package_search_backend()).is_some()
             && query.text.chars().count() >= MIN_PACKAGE_QUERY_CHARS
     }
 
@@ -727,7 +786,7 @@ impl Sources {
             )];
         }
 
-        if package_backend_for_query(query, self.package_search_backend).is_none() {
+        if package_backend_for_query(query, self.package_search_backend()).is_none() {
             return vec![instruction_result(
                 "Package search unavailable",
                 "Install pacman or paru to search installable packages",
@@ -756,9 +815,9 @@ impl Sources {
         let evolution_helper_available =
             email_config.evolution_enabled && evolution_helper_command(email_config).is_some();
         let any_backend_available = (email_config.thunderbird_enabled
-            && !self.thunderbird_email_database_paths.is_empty())
+            && !self.thunderbird_databases().is_empty())
             || evolution_helper_available
-            || (email_config.local_mail_enabled && !self.local_email_entries.is_empty());
+            || self.local_mail_available(email_config);
         if !any_backend_available && query.mode == SearchMode::Email {
             return vec![instruction_result(
                 "No email source found",
@@ -797,7 +856,7 @@ impl Sources {
             action: item.action.clone(),
         };
 
-        if let Ok(mut predictions) = self.predictions.lock() {
+        if let Ok(mut predictions) = self.predictions().lock() {
             let _ = predictions.record(prediction, current_unix_time());
         }
     }
@@ -838,10 +897,9 @@ impl Sources {
 
         if matches!(mode, SearchMode::All | SearchMode::Pass)
             && config.sources.pass
-            && self.pass_available
-            && let Some(draft) = clipboard_url
-                .and_then(password_url_draft)
-                .filter(|draft| !self.password_entry_exists(&draft.entry))
+            && let Some(draft) = clipboard_url.and_then(password_url_draft)
+            && self.pass_available()
+            && !self.password_entry_exists(&draft.entry)
         {
             results.push(add_password_result(&draft.entry, Some(draft.url)));
         }
@@ -852,7 +910,7 @@ impl Sources {
         }
 
         if mode.includes(SearchMode::Apps) && config.sources.apps {
-            results.extend(self.apps.iter().take(8).map(|app| ResultItem {
+            results.extend(self.apps().iter().take(8).map(|app| ResultItem {
                 prediction_key: Some(app_prediction_key(&app.desktop_id)),
                 title: app.name.clone(),
                 subtitle: if app.description.is_empty() {
@@ -879,8 +937,8 @@ impl Sources {
                     "mail-unread-symbolic",
                     65,
                 ));
-            } else if self.thunderbird_email_database_paths.is_empty()
-                && self.local_email_entries.is_empty()
+            } else if self.thunderbird_databases().is_empty()
+                && (!config.integrations.email.local_mail_enabled || self.local_mail().is_empty())
                 && evolution_helper_command(&config.integrations.email).is_none()
             {
                 results.push(instruction_result(
@@ -956,7 +1014,7 @@ impl Sources {
         }
 
         if mode.includes(SearchMode::Ssh) && config.sources.ssh {
-            results.extend(self.ssh_hosts.iter().take(4).map(|host| ResultItem {
+            results.extend(self.ssh_hosts().iter().take(4).map(|host| ResultItem {
                 prediction_key: Some(ssh_prediction_key(host)),
                 title: host.clone(),
                 subtitle: "Open an SSH session".to_string(),
@@ -979,7 +1037,7 @@ impl Sources {
                 ));
                 return results;
             }
-            if !self.pass_available {
+            if !self.pass_available() {
                 results.push(instruction_result(
                     "pass is not installed",
                     "Install pass to search password-store entries",
@@ -988,7 +1046,7 @@ impl Sources {
                     65,
                 ));
             } else if self
-                .pass_entries
+                .pass_entries()
                 .lock()
                 .is_ok_and(|entries| entries.is_empty())
             {
@@ -1089,7 +1147,7 @@ impl Sources {
                 ));
                 return results;
             }
-            if self.qalc_available {
+            if self.qalc_available() {
                 results.push(instruction_result(
                     "Calculator mode",
                     "Type an expression like 2+2 and press Enter to copy the result",
@@ -1133,7 +1191,7 @@ impl Sources {
         }
 
         let mut items = self
-            .apps
+            .apps()
             .iter()
             .filter_map(|app| {
                 let score = score_text(&app.search_blob, &query.text)?;
@@ -1259,7 +1317,7 @@ impl Sources {
         }
 
         let mut items = self
-            .ssh_hosts
+            .ssh_hosts()
             .iter()
             .filter_map(|host| {
                 let score = score_text(host, &query.text)?;
@@ -1296,7 +1354,7 @@ impl Sources {
             return Vec::new();
         }
 
-        if !self.pass_available {
+        if !self.pass_available() {
             if query.mode == SearchMode::Pass {
                 return vec![ResultItem {
                     prediction_key: None,
@@ -1316,7 +1374,7 @@ impl Sources {
         if query.mode == SearchMode::Pass
             && !query.text.is_empty()
             && !self
-                .pass_entries
+                .pass_entries()
                 .lock()
                 .is_ok_and(|entries| entries.iter().any(|entry| entry.name == query.text))
         {
@@ -1324,7 +1382,7 @@ impl Sources {
         }
 
         let pass_entries = self
-            .pass_entries
+            .pass_entries()
             .lock()
             .map(|entries| entries.clone())
             .unwrap_or_default();
@@ -1360,12 +1418,12 @@ impl Sources {
         let evolution_helper_available =
             email_config.evolution_enabled && evolution_helper_command(email_config).is_some();
         let any_backend_available = (email_config.thunderbird_enabled
-            && !self.thunderbird_email_database_paths.is_empty())
+            && !self.thunderbird_databases().is_empty())
             || evolution_helper_available
-            || (email_config.local_mail_enabled && !self.local_email_entries.is_empty());
+            || (email_config.local_mail_enabled && !self.local_mail().is_empty());
         let mut seen_open_urls = HashSet::new();
         let mut items = Vec::new();
-        if email_config.thunderbird_enabled && !self.thunderbird_email_database_paths.is_empty() {
+        if email_config.thunderbird_enabled && !self.thunderbird_databases().is_empty() {
             items.extend(self.search_thunderbird_email(
                 query,
                 now,
@@ -1381,9 +1439,9 @@ impl Sources {
                 &mut seen_open_urls,
             ));
         }
-        if email_config.local_mail_enabled && !self.local_email_entries.is_empty() {
+        if email_config.local_mail_enabled {
             items.extend(self.search_local_email_entries(
-                &self.local_email_entries,
+                self.local_mail(),
                 query,
                 now,
                 EmailBackend::LocalMail,
@@ -1418,7 +1476,7 @@ impl Sources {
         }
 
         let mut items = Vec::new();
-        for database in &self.thunderbird_email_database_paths {
+        for database in self.thunderbird_databases() {
             let Ok(output) = Command::new("sqlite3")
                 .args([
                     "-readonly",
@@ -1539,7 +1597,7 @@ impl Sources {
         });
 
         let mut suggestions = self
-            .commands
+            .commands()
             .iter()
             .filter_map(|command| {
                 let score = score_text(command, &query.text)?;
@@ -1624,14 +1682,22 @@ impl Sources {
 
     fn search_bookmarks(&self, query: &QueryInput, now: u64) -> Vec<ResultItem> {
         if !self.current_config().sources.bookmarks {
-            if query.mode == SearchMode::All {
-                return Vec::new();
-            }
             return Vec::new();
         }
 
-        let mut items = self
-            .bookmarks
+        let bookmarks = match self.bookmarks.get() {
+            Some(bookmarks) => bookmarks,
+            None => {
+                let bookmarks = load_browser_bookmarks();
+                // A superseded search can interrupt SQLite midway through the profiles.
+                // Only publish complete indexes to later queries and windows.
+                if crate::search_runtime::cancelled() {
+                    return Vec::new();
+                }
+                self.bookmarks.get_or_init(|| bookmarks)
+            }
+        };
+        let mut items = bookmarks
             .iter()
             .filter_map(|bookmark| {
                 let score = score_text(&bookmark.search_blob, &query.text)?;
@@ -1662,6 +1728,7 @@ impl Sources {
 
         let mut items = self
             .recent_files
+            .get_or_init(load_recent_files)
             .iter()
             .enumerate()
             .filter_map(|(index, recent)| {
@@ -1700,7 +1767,7 @@ impl Sources {
         let program = words.next()?;
         words.next()?;
 
-        if !self.commands.iter().any(|command| command == program) {
+        if !self.commands().iter().any(|command| command == program) {
             return None;
         }
 
@@ -1724,7 +1791,7 @@ impl Sources {
             return None;
         }
 
-        if !self.qalc_available {
+        if !self.qalc_available() {
             return None;
         }
 
@@ -1818,7 +1885,7 @@ impl Sources {
     }
 
     fn prediction_boost(&self, key: &str, now: u64) -> i32 {
-        self.predictions
+        self.predictions()
             .lock()
             .map(|predictions| {
                 predictions.boost_allowed(key, now, &self.current_config().history_disabled_sources)
@@ -1827,7 +1894,7 @@ impl Sources {
     }
 
     fn top_prediction_results(&self, now: u64) -> Vec<ResultItem> {
-        self.predictions
+        self.predictions()
             .lock()
             .map(|predictions| {
                 predictions
@@ -4113,10 +4180,10 @@ mod tests {
     use crate::prediction::{PredictionStore, StoredPrediction};
     use std::fs::{self, File};
     use std::path::Path;
-    use std::sync::{Arc, Mutex};
+    use std::sync::{Arc, Mutex, OnceLock};
 
-    fn empty_prediction_store() -> Arc<Mutex<PredictionStore>> {
-        Arc::new(Mutex::new(PredictionStore::disabled()))
+    fn empty_prediction_store() -> OnceLock<Arc<Mutex<PredictionStore>>> {
+        Arc::new(Mutex::new(PredictionStore::disabled())).into()
     }
 
     #[test]
@@ -4127,6 +4194,21 @@ mod tests {
         let error = super::run_command_with_timeout(command, 50).unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
         assert!(start.elapsed() < std::time::Duration::from_secs(2));
+    }
+
+    #[test]
+    fn opening_apps_only_initializes_its_own_index() {
+        let sources = Sources::with_config(Default::default());
+        assert!(sources.apps.get().is_none());
+        sources.search_snapshot("", SearchMode::Apps, None);
+        assert!(sources.apps.get().is_some());
+        assert!(sources.ssh_hosts.get().is_none());
+        assert!(sources.pass_entries.get().is_none());
+        assert!(sources.commands.get().is_none());
+        assert!(sources.bookmarks.get().is_none());
+        assert!(sources.recent_files.get().is_none());
+        assert!(sources.thunderbird_email_database_paths.get().is_none());
+        assert!(sources.local_email_entries.get().is_none());
     }
 
     #[test]
@@ -4273,32 +4355,32 @@ mod tests {
     fn prediction_store_with(
         prediction: StoredPrediction,
         now: u64,
-    ) -> Arc<Mutex<PredictionStore>> {
+    ) -> OnceLock<Arc<Mutex<PredictionStore>>> {
         let mut store = PredictionStore::disabled();
         store.record(prediction, now).expect("record prediction");
-        Arc::new(Mutex::new(store))
+        Arc::new(Mutex::new(store)).into()
     }
 
     fn empty_sources() -> Sources {
         let mut sources = Sources::with_config(crate::config::LauncherConfig::default());
-        sources.apps = Vec::new();
-        sources.ssh_hosts = Vec::new();
+        sources.apps = Vec::new().into();
+        sources.ssh_hosts = Vec::new().into();
         sources.pass_entries = pass_entries(Vec::new());
-        sources.commands = Vec::new();
-        sources.bookmarks = Vec::new();
-        sources.recent_files = Vec::new();
-        sources.thunderbird_email_database_paths = Vec::new();
-        sources.local_email_entries = Vec::new();
-        sources.file_search_backend = None;
-        sources.package_search_backend = None;
-        sources.pass_available = false;
-        sources.qalc_available = false;
+        sources.commands = Vec::new().into();
+        sources.bookmarks = Vec::new().into();
+        sources.recent_files = Vec::new().into();
+        sources.thunderbird_email_database_paths = Vec::new().into();
+        sources.local_email_entries = Vec::new().into();
+        sources.file_search_backend = None.into();
+        sources.package_search_backend = None.into();
+        sources.pass_available = false.into();
+        sources.qalc_available = false.into();
         sources.predictions = empty_prediction_store();
         sources
     }
 
-    fn pass_entries(entries: Vec<super::PassEntry>) -> Arc<Mutex<Vec<super::PassEntry>>> {
-        Arc::new(Mutex::new(entries))
+    fn pass_entries(entries: Vec<super::PassEntry>) -> OnceLock<Mutex<Vec<super::PassEntry>>> {
+        Mutex::new(entries).into()
     }
 
     #[test]
@@ -4334,7 +4416,7 @@ mod tests {
         let text = std::env::var("LUMA_TEST_CONTENT_QUERY").expect("content query");
         let path = std::env::var("LUMA_TEST_CONTENT_PATH").expect("indexed file path");
         let sources = Sources {
-            file_search_backend: FileSearchBackend::detect(),
+            file_search_backend: FileSearchBackend::detect().into(),
             ..empty_sources()
         };
         for mode in [SearchMode::All, SearchMode::Files] {
@@ -4402,7 +4484,7 @@ aur/visual-studio-code-bin 1.101.0-1 (+1925 8.44)
     #[test]
     fn package_search_is_deferred_for_all_and_package_modes() {
         let mut sources = empty_sources();
-        sources.package_search_backend = Some(PackageSearchBackend::Pacman);
+        sources.package_search_backend = Some(PackageSearchBackend::Pacman).into();
 
         let all_snapshot = sources.search_snapshot("firefox", SearchMode::All, None);
         assert!(all_snapshot.deferred.packages);
@@ -4586,7 +4668,8 @@ aur/veloren 0.18.0-1 [+21 ~0.00]
             unread: false,
             has_attachment: false,
             search_blob: "quarterly update robin inbox".to_string(),
-        }];
+        }]
+        .into();
 
         let query = QueryInput::parse("mail: quarterly", SearchMode::All);
         let results = sources.search_email(&query, 1_700_000_000);
@@ -4789,7 +4872,8 @@ aur/veloren 0.18.0-1 [+21 ~0.00]
             executable: "report-studio".to_string(),
             icon_name: "application-x-executable-symbolic".to_string(),
             search_blob: "report studio".to_string(),
-        }];
+        }]
+        .into();
         sources.local_email_entries = vec![EmailEntry {
             subject: "report".to_string(),
             sender: "Robin <robin@example.com>".to_string(),
@@ -4803,7 +4887,8 @@ aur/veloren 0.18.0-1 [+21 ~0.00]
             unread: false,
             has_attachment: false,
             search_blob: "report".to_string(),
-        }];
+        }]
+        .into();
 
         let results = sources.search("report", SearchMode::All);
 
@@ -4829,7 +4914,8 @@ aur/veloren 0.18.0-1 [+21 ~0.00]
             title: "Example".to_string(),
             url: "https://example.com".to_string(),
             search_blob: "https://example.com example bookmark".to_string(),
-        }];
+        }]
+        .into();
 
         let results = sources.search("https://example.com", SearchMode::All);
 
@@ -4850,7 +4936,8 @@ aur/veloren 0.18.0-1 [+21 ~0.00]
             title: "Reddit".to_string(),
             url: "https://reddit.com".to_string(),
             search_blob: "reddit https://reddit.com reddit.com".to_string(),
-        }];
+        }]
+        .into();
 
         let results = sources.search("reddit.com", SearchMode::All);
 
@@ -5089,7 +5176,7 @@ aur/veloren 0.18.0-1 [+21 ~0.00]
     #[test]
     fn file_mode_requires_a_minimum_query_length_before_shelling_out() {
         let sources = Sources {
-            file_search_backend: Some(FileSearchBackend::LocalSearch),
+            file_search_backend: Some(FileSearchBackend::LocalSearch).into(),
             ..empty_sources()
         };
 
@@ -5107,7 +5194,7 @@ aur/veloren 0.18.0-1 [+21 ~0.00]
                 name: "github/work".to_string(),
                 search_blob: "github/work".to_string(),
             }]),
-            pass_available: true,
+            pass_available: true.into(),
             ..empty_sources()
         };
 
@@ -5129,7 +5216,7 @@ aur/veloren 0.18.0-1 [+21 ~0.00]
                 name: "github/work".to_string(),
                 search_blob: "github/work".to_string(),
             }]),
-            pass_available: true,
+            pass_available: true.into(),
             ..empty_sources()
         };
 
@@ -5153,7 +5240,7 @@ aur/veloren 0.18.0-1 [+21 ~0.00]
     #[test]
     fn pass_queries_offer_to_add_the_typed_entry() {
         let sources = Sources {
-            pass_available: true,
+            pass_available: true.into(),
             ..empty_sources()
         };
 
@@ -5169,7 +5256,7 @@ aur/veloren 0.18.0-1 [+21 ~0.00]
     #[test]
     fn empty_pass_mode_offers_to_add_clipboard_url_host() {
         let sources = Sources {
-            pass_available: true,
+            pass_available: true.into(),
             ..empty_sources()
         };
 
@@ -5190,7 +5277,7 @@ aur/veloren 0.18.0-1 [+21 ~0.00]
     #[test]
     fn empty_all_mode_offers_to_add_clipboard_url_host() {
         let sources = Sources {
-            pass_available: true,
+            pass_available: true.into(),
             ..empty_sources()
         };
 
@@ -5215,7 +5302,7 @@ aur/veloren 0.18.0-1 [+21 ~0.00]
                 name: "login.example.com".to_string(),
                 search_blob: "login.example.com".to_string(),
             }]),
-            pass_available: true,
+            pass_available: true.into(),
             ..empty_sources()
         };
 
@@ -5239,7 +5326,7 @@ aur/veloren 0.18.0-1 [+21 ~0.00]
                 name: "github/work".to_string(),
                 search_blob: "github/work".to_string(),
             }]),
-            pass_available: true,
+            pass_available: true.into(),
             ..empty_sources()
         };
 
@@ -5272,7 +5359,8 @@ aur/veloren 0.18.0-1 [+21 ~0.00]
                     icon_name: "beta".to_string(),
                     search_blob: "beta browser web browser".to_string(),
                 },
-            ],
+            ]
+            .into(),
             predictions: prediction_store_with(
                 StoredPrediction {
                     key: "app:beta.desktop".to_string(),
@@ -5304,7 +5392,8 @@ aur/veloren 0.18.0-1 [+21 ~0.00]
                 executable: "alpha".to_string(),
                 icon_name: "alpha".to_string(),
                 search_blob: "alpha first app".to_string(),
-            }],
+            }]
+            .into(),
             predictions: prediction_store_with(
                 StoredPrediction {
                     key: "cmd:git status".to_string(),
@@ -5330,7 +5419,7 @@ aur/veloren 0.18.0-1 [+21 ~0.00]
     #[test]
     fn all_mode_surfaces_command_runner_when_input_starts_with_known_command() {
         let sources = Sources {
-            commands: vec!["systemctl".to_string()],
+            commands: vec!["systemctl".to_string()].into(),
             ..empty_sources()
         };
 
@@ -5439,13 +5528,15 @@ aur/veloren 0.18.0-1 [+21 ~0.00]
                 title: "Rust Documentation".to_string(),
                 url: "https://doc.rust-lang.org/".to_string(),
                 search_blob: "rust documentation https://doc.rust-lang.org/".to_string(),
-            }],
+            }]
+            .into(),
             recent_files: vec![RecentFileEntry {
                 title: "Project Plan".to_string(),
                 path: "/home/robin/Documents/Project Plan.pdf".to_string(),
                 modified: 20260505101112,
                 search_blob: "project plan /home/robin/documents/project plan.pdf".to_string(),
-            }],
+            }]
+            .into(),
             ..empty_sources()
         };
 
@@ -5477,13 +5568,15 @@ aur/veloren 0.18.0-1 [+21 ~0.00]
                 title: "Project Board".to_string(),
                 url: "https://example.com/project".to_string(),
                 search_blob: "project board https://example.com/project".to_string(),
-            }],
+            }]
+            .into(),
             recent_files: vec![RecentFileEntry {
                 title: "Project Notes".to_string(),
                 path: "/home/robin/project.txt".to_string(),
                 modified: 20260505101112,
                 search_blob: "project notes /home/robin/project.txt".to_string(),
-            }],
+            }]
+            .into(),
             ..empty_sources()
         };
 
@@ -5510,7 +5603,7 @@ aur/veloren 0.18.0-1 [+21 ~0.00]
     #[test]
     fn deferred_search_plans_for_files_and_mail_in_all_mode() {
         let mut sources = empty_sources();
-        sources.file_search_backend = Some(FileSearchBackend::LocalSearch);
+        sources.file_search_backend = Some(FileSearchBackend::LocalSearch).into();
         sources.local_email_entries = vec![EmailEntry {
             subject: "Reddit digest".to_string(),
             sender: "Reddit <noreply@reddit.com>".to_string(),
@@ -5524,7 +5617,8 @@ aur/veloren 0.18.0-1 [+21 ~0.00]
             unread: false,
             has_attachment: false,
             search_blob: "reddit digest inbox".to_string(),
-        }];
+        }]
+        .into();
 
         let snapshot = sources.search_snapshot("reddit", SearchMode::All, None);
 
@@ -5541,7 +5635,7 @@ aur/veloren 0.18.0-1 [+21 ~0.00]
     #[test]
     fn all_mode_calculator_search_is_immediate() {
         let mut sources = empty_sources();
-        sources.qalc_available = true;
+        sources.qalc_available = true.into();
 
         let snapshot = sources.search_snapshot("2+2", SearchMode::All, None);
 
@@ -5584,13 +5678,15 @@ aur/veloren 0.18.0-1 [+21 ~0.00]
             executable: "firefox".to_string(),
             icon_name: "firefox".to_string(),
             search_blob: "firefox web browser".to_string(),
-        }];
+        }]
+        .into();
         sources.recent_files = vec![RecentFileEntry {
             title: "Firefox Notes".to_string(),
             path: "/tmp/firefox-notes.txt".to_string(),
             modified: 0,
             search_blob: "firefox notes".to_string(),
-        }];
+        }]
+        .into();
 
         let snapshot = sources.search_snapshot("firefox", SearchMode::All, None);
 
@@ -5620,12 +5716,14 @@ aur/veloren 0.18.0-1 [+21 ~0.00]
             executable: "firefox".to_string(),
             icon_name: "firefox".to_string(),
             search_blob: "firefox web browser".to_string(),
-        }];
+        }]
+        .into();
         sources.bookmarks = vec![BookmarkEntry {
             title: "Firefox".to_string(),
             url: "https://www.mozilla.org/firefox/".to_string(),
             search_blob: "firefox https://www.mozilla.org/firefox/".to_string(),
-        }];
+        }]
+        .into();
         sources.predictions = prediction_store_with(
             StoredPrediction {
                 key: "bookmark:https://www.mozilla.org/firefox/".to_string(),

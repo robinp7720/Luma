@@ -22,6 +22,12 @@ install -Dm755 target/release/luma-mail-eds ~/.local/bin/luma-mail-eds
 Add `~/.local/bin` to your `PATH` and bind `Luma --toggle` to a keyboard shortcut
 in your compositor.
 
+For a faster first shortcut, run `Luma --background` once at desktop login.
+It prepares GTK without opening a window and stays available until logout.
+Search indexes load on demand. A standalone launch exits after its configured
+idle timeout (30 seconds by default).
+Set `ui.idle_timeout_seconds` to `0` in `config.json` to opt out of background retention.
+
 Optional tools enable additional sources: `localsearch` for indexed file search,
 `pass` for passwords, `qalc` for calculations, and `cliphist` with `wl-copy` for
 clipboard history. [Vigil](https://github.com/robinp7720/Vigil) adds shared desktop

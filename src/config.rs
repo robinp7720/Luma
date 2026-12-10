@@ -244,6 +244,29 @@ impl ConfigStore {
             .unwrap_or_else(|_| LauncherConfig::default())
     }
 
+    /// Pick up edits between activations, retaining the current settings during a partial write.
+    pub fn reload(&self) -> bool {
+        let Some(path) = self.path() else {
+            return false;
+        };
+        let next = match fs::read_to_string(path) {
+            Ok(contents) => match serde_json::from_str(&contents) {
+                Ok(config) => config,
+                Err(_) => return false,
+            },
+            Err(error) if error.kind() == io::ErrorKind::NotFound => LauncherConfig::default(),
+            Err(_) => return false,
+        };
+        let Ok(mut current) = self.config.lock() else {
+            return false;
+        };
+        if *current == next {
+            return false;
+        }
+        *current = next;
+        true
+    }
+
     pub fn replace(&self, config: LauncherConfig) {
         if let Ok(mut current) = self.config.lock() {
             *current = config;
@@ -321,6 +344,22 @@ mod tests {
         assert_eq!(config.integrations.email.evolution_helper_timeout_ms, 5_000);
         assert!(config.integrations.email.local_mail_enabled);
         assert!(config.ui.use_layer_shell);
+    }
+
+    #[test]
+    fn resident_config_reloads_complete_edits_and_handles_removal() {
+        let path = temp_config_path("resident");
+        let store = ConfigStore::load_from_path(path.clone()).unwrap();
+        fs::write(&path, r#"{"default_mode":"Apps"}"#).unwrap();
+        assert!(store.reload());
+        assert_eq!(store.current().default_mode, SearchMode::Apps);
+        assert!(!store.reload());
+        fs::write(&path, "{").unwrap();
+        assert!(!store.reload());
+        assert_eq!(store.current().default_mode, SearchMode::Apps);
+        fs::remove_file(path).unwrap();
+        assert!(store.reload());
+        assert_eq!(store.current(), LauncherConfig::default());
     }
 
     #[test]

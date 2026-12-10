@@ -37,6 +37,11 @@ pub(crate) fn set_level_sink(sink: LevelSink) {
     LEVEL_SINK.with(|slot| slot.replace(Some(sink)));
 }
 
+pub(crate) fn clear_level_controls() {
+    LEVEL_SINK.with(|slot| slot.take());
+    LEVEL_ROWS.with(|rows| rows.borrow_mut().clear());
+}
+
 /// Moves sliders to fresh live values without rebuilding their rows, unless
 /// the user is adjusting them.
 pub(crate) fn sync_levels(results: &[ResultItem]) {

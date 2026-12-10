@@ -175,7 +175,7 @@ impl Sources {
             return Vec::new();
         }
 
-        let Some(backend) = package_backend_for_query(query, self.package_search_backend) else {
+        let Some(backend) = package_backend_for_query(query, self.package_search_backend()) else {
             if query.mode == SearchMode::Packages {
                 return self.package_search_status_result(query);
             }
